@@ -235,3 +235,80 @@ def test_should_refuse_the_approval_when_a_comment_names_a_merchant_that_no_deci
     # then
     assert exit_code == 1
     assert not (tmp_path / "b.json").exists()
+
+
+def test_should_give_each_transaction_its_own_category_and_comment_when_the_user_answers_a_merchant_row_per_transaction(tmp_path: Path) -> None:
+    # given
+    undecided = [
+        {"merchantKey": "WWW.PARCELWORLD", "transaction": _build_transaction_line("t-1", "Groceries", GROCERIES_ID)},
+        {"merchantKey": "WWW.PARCELWORLD", "transaction": _build_transaction_line("t-2", "Groceries", GROCERIES_ID)},
+    ]
+    categories_by_key = {
+        "cafe": {"id": CAFE_ID, "name": "Cafes & Restaurants", "parent_id": None},
+        "groceries": {"id": GROCERIES_ID, "name": "Groceries", "parent_id": None},
+    }
+
+    # when
+    batches, verified_entries = _run_approve(
+        tmp_path,
+        {"changes": [], "undecided": undecided, "categoriesByKey": categories_by_key},
+        "--set", "tx:t-1=cafe", "--comment", "tx:t-1=Coffee beans",
+        "--keep", "tx:t-2", "--comment", "tx:t-2=Flour",
+    )
+
+    # then
+    assert batches["upsertBatches"] == [[{"id": "t-1", "categoryId": CAFE_ID, "comment": "Coffee beans"}, {"id": "t-2", "comment": "Flour"}]]
+    assert verified_entries["t-1"]["category"] == "Cafes & Restaurants"
+    assert verified_entries["t-2"]["comment"] == "Flour"
+
+
+def test_should_follow_the_answer_for_the_transaction_over_the_answer_for_its_merchant_when_both_are_given(tmp_path: Path) -> None:
+    # given
+    changes = [_build_change("t-1", "BAKERY", "high"), _build_change("t-2", "BAKERY", "high", GROCERIES_ID)]
+
+    # when
+    batches, verified_entries = _run_approve(tmp_path, {"changes": changes}, "--comment", "BAKERY=Bread", "--keep", "tx:t-2", "--comment", "tx:t-2=Cake")
+
+    # then
+    assert batches["upsertBatches"] == [[{"id": "t-1", "categoryId": CAFE_ID, "comment": "Bread"}, {"id": "t-2", "comment": "Cake"}]]
+    assert verified_entries["t-2"]["category"] == "Groceries"
+
+
+def test_should_leave_only_the_skipped_transaction_open_when_the_user_skips_1_transaction_of_a_merchant(tmp_path: Path) -> None:
+    # given
+    changes = [_build_change("t-1", "BAKERY", "high"), _build_change("t-2", "BAKERY", "high")]
+
+    # when
+    batches, verified_entries = _run_approve(tmp_path, {"changes": changes}, "--skip", "tx:t-2")
+
+    # then
+    assert batches["upsertBatches"] == [[{"id": "t-1", "categoryId": CAFE_ID}]]
+    assert sorted(verified_entries) == ["t-1"]
+
+
+def test_should_refuse_the_approval_when_an_answer_names_a_transaction_that_no_row_holds(tmp_path: Path) -> None:
+    # given
+    proposal_path = tmp_path / "proposal.json"
+    proposal_path.write_text(json.dumps({"changes": [_build_change("t-1", "BAKERY", "high")]}), encoding="utf-8")
+
+    # when
+    exit_code = main(["approve", "--proposal", str(proposal_path), "--keep", "tx:t-9", "--out", str(tmp_path / "b.json"), "--home", str(tmp_path)])
+
+    # then
+    assert exit_code == 1
+    assert not (tmp_path / "b.json").exists()
+
+
+def test_should_refuse_the_approval_when_2_answers_name_the_same_transaction(tmp_path: Path) -> None:
+    # given
+    proposal_path = tmp_path / "proposal.json"
+    proposal_path.write_text(json.dumps({"changes": [_build_change("t-1", "BAKERY", "high", GROCERIES_ID)]}), encoding="utf-8")
+
+    # when
+    exit_code = main([
+        "approve", "--proposal", str(proposal_path), "--keep", "tx:t-1", "--skip", "tx:t-1", "--out", str(tmp_path / "b.json"), "--home", str(tmp_path)
+    ])
+
+    # then
+    assert exit_code == 1
+    assert not (tmp_path / "b.json").exists()

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field, replace
 from datetime import date
+from enum import Enum
 from typing import Any
 
 from zenmoney_cleaner.settings.settings import Confidence
@@ -10,6 +11,10 @@ _COMMENT_SEPARATOR = " · "
 
 
 class ProposalFormatError(Exception):
+    pass
+
+
+class ConflictingAnswersError(Exception):
     pass
 
 
@@ -26,14 +31,68 @@ class Confirmation:
     comment: str | None = None
 
 
+class Verdict(Enum):
+    UNANSWERED = "unanswered"
+    SKIP = "skip"
+    KEEP = "keep"
+    CHOOSE = "choose"
+
+
+@dataclass(frozen=True)
+class UserAnswer:
+    verdict: Verdict
+    category_key: str | None = None
+
+
+_UNANSWERED = UserAnswer(Verdict.UNANSWERED)
+
+
+@dataclass(frozen=True)
+class TargetAnswers:
+    skipped_targets: frozenset[str] = frozenset()
+    kept_targets: frozenset[str] = frozenset()
+    chosen_category_keys_by_target_map: dict[str, str] = field(default_factory=dict)
+    comments_by_target_map: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        chosen_targets = set(self.chosen_category_keys_by_target_map)
+        conflicting_targets = (self.skipped_targets & self.kept_targets) | (self.skipped_targets & chosen_targets) | (self.kept_targets & chosen_targets)
+        if conflicting_targets:
+            raise ConflictingAnswersError(f"--skip, --keep and --set name the same targets more than once: {sorted(conflicting_targets)}")
+
+    def list_answered_targets(self) -> set[str]:
+        return set(self.skipped_targets | self.kept_targets) | set(self.chosen_category_keys_by_target_map)
+
+    def find_answer(self, target: str | None) -> UserAnswer:
+        if target in self.chosen_category_keys_by_target_map:
+            return UserAnswer(Verdict.CHOOSE, self.chosen_category_keys_by_target_map[target])
+        if target in self.kept_targets:
+            return UserAnswer(Verdict.KEEP)
+        if target in self.skipped_targets:
+            return UserAnswer(Verdict.SKIP)
+        return _UNANSWERED
+
+
 @dataclass(frozen=True)
 class ReviewAnswers:
     minimum_confidence: Confidence
-    skipped_merchant_keys: frozenset[str] = frozenset()
-    kept_merchant_keys: frozenset[str] = frozenset()
-    chosen_category_keys_by_merchant_key_map: dict[str, str] = field(default_factory=dict)
+    merchant_answers: TargetAnswers = field(default_factory=TargetAnswers)
+    transaction_answers: TargetAnswers = field(default_factory=TargetAnswers)
     kept_undecided_merchant_keys: frozenset[str | None] = frozenset()
-    comments_by_merchant_key_map: dict[str, str] = field(default_factory=dict)
+
+    def find_answer(self, raw_item: dict[str, Any]) -> UserAnswer:
+        transaction_answer = self.transaction_answers.find_answer(raw_item["transaction"]["id"])
+        if transaction_answer.verdict != Verdict.UNANSWERED:
+            return transaction_answer
+
+        return self.merchant_answers.find_answer(raw_item["merchantKey"])
+
+    def find_comment(self, raw_item: dict[str, Any]) -> str | None:
+        transaction_comment = self.transaction_answers.comments_by_target_map.get(raw_item["transaction"]["id"])
+        if transaction_comment is not None:
+            return transaction_comment
+
+        return self.merchant_answers.comments_by_target_map.get(raw_item["merchantKey"])
 
 
 @dataclass(frozen=True)
@@ -47,29 +106,29 @@ class Approval:
 def approve_proposal(raw_proposal: dict[str, Any], answers: ReviewAnswers) -> Approval:
     changes = _read_changes(raw_proposal)
     undecided = raw_proposal.get("undecided", [])
-    user_decided_merchant_keys = answers.skipped_merchant_keys | answers.kept_merchant_keys | set(answers.chosen_category_keys_by_merchant_key_map)
+    open_items = changes + undecided
+    _require_transactions_of(open_items, answers.transaction_answers.list_answered_targets(), "--skip, --keep or --set")
+    answered_changes = [(change, answers.find_answer(change)) for change in changes]
+    answered_undecided = [(item, answers.find_answer(item)) for item in undecided]
+
     approved_changes = [
         change
-        for change in changes
-        if Confidence(change["confidence"]).reaches(answers.minimum_confidence) and change["merchantKey"] not in user_decided_merchant_keys
+        for change, answer in answered_changes
+        if answer.verdict == Verdict.UNANSWERED and Confidence(change["confidence"]).reaches(answers.minimum_confidence)
     ]
-    open_items = changes + undecided
-    kept_items = [
-        item
-        for item in changes + undecided
-        if item["transaction"]["currentCategoryId"]
-        and (item["merchantKey"] in answers.kept_merchant_keys or (item in undecided and item["merchantKey"] in answers.kept_undecided_merchant_keys))
+    kept_items = [item for item, answer in answered_changes + answered_undecided if answer.verdict == Verdict.KEEP] + [
+        item for item, answer in answered_undecided if answer.verdict == Verdict.UNANSWERED and item["merchantKey"] in answers.kept_undecided_merchant_keys
     ]
-    chosen_items = [item for item in open_items if item["merchantKey"] in answers.chosen_category_keys_by_merchant_key_map]
-    agreements = [agreement for agreement in raw_proposal.get("agreements", []) if agreement["merchantKey"] not in answers.skipped_merchant_keys]
+    kept_items = [item for item in kept_items if item["transaction"]["currentCategoryId"]]
+    chosen_items = [(item, answer.category_key) for item, answer in answered_changes + answered_undecided if answer.verdict == Verdict.CHOOSE]
+    agreements = [
+        agreement for agreement in raw_proposal.get("agreements", []) if agreement["merchantKey"] not in answers.merchant_answers.skipped_targets
+    ]
 
     unchanged_confirmations = [_confirm_current_category(item, "user", "user kept the current category") for item in kept_items] + [
         _confirm_current_category(agreement, agreement["source"], agreement.get("reason", "")) for agreement in agreements
     ]
-    chosen_confirmations = [
-        _confirm_chosen_category(item, _find_chosen_category(raw_proposal, answers.chosen_category_keys_by_merchant_key_map[item["merchantKey"]]))
-        for item in chosen_items
-    ]
+    chosen_confirmations = [_confirm_chosen_category(item, _find_chosen_category(raw_proposal, category_key)) for item, category_key in chosen_items]
     confirmations = (
         [_confirm_new_category(change) for change in approved_changes if change["action"] == "categorize"]
         + chosen_confirmations
@@ -82,8 +141,8 @@ def approve_proposal(raw_proposal: dict[str, Any], answers: ReviewAnswers) -> Ap
         upserts += [{"id": confirmation.transaction_id, "isReviewed": True} for confirmation in unchanged_confirmations]
     delete_ids = [change["deleteId"] for change in approved_changes if change.get("deleteId")]
 
-    decided_items = [change for change in approved_changes if not change.get("deleteId")] + kept_items + chosen_items + agreements
-    comments_by_transaction_id_map = _join_comments(decided_items, answers.comments_by_merchant_key_map)
+    decided_items = [change for change in approved_changes if not change.get("deleteId")] + kept_items + [item for item, _ in chosen_items] + agreements
+    comments_by_transaction_id_map = _join_comments(decided_items, answers)
     confirmations = [replace(confirmation, comment=comments_by_transaction_id_map.get(confirmation.transaction_id)) for confirmation in confirmations]
     upserts = _add_comments(upserts, comments_by_transaction_id_map)
 
@@ -91,6 +150,12 @@ def approve_proposal(raw_proposal: dict[str, Any], answers: ReviewAnswers) -> Ap
         confirmation.transaction_id for confirmation in confirmations
     }
     return Approval(_split(upserts), _split(delete_ids), tuple(confirmations), _find_checked_until(raw_proposal, open_items, decided_ids))
+
+
+def _require_transactions_of(raw_items: list[dict[str, Any]], transaction_ids: set[str], options_text: str) -> None:
+    unknown_transaction_ids = transaction_ids - {item["transaction"]["id"] for item in raw_items}
+    if unknown_transaction_ids:
+        raise ProposalFormatError(f"{options_text} name transactions that no fitting row of the proposal holds: {sorted(unknown_transaction_ids)}")
 
 
 def _find_checked_until(raw_proposal: dict[str, Any], open_items: list[dict[str, Any]], decided_ids: set[str]) -> date | None:
@@ -101,16 +166,18 @@ def _find_checked_until(raw_proposal: dict[str, Any], open_items: list[dict[str,
     return min(left_open_days, default=date.fromisoformat(raw_proposal["checkedUntil"]))
 
 
-def _join_comments(decided_items: list[dict[str, Any]], comments_by_merchant_key_map: dict[str, str]) -> dict[str, str]:
-    unknown_merchant_keys = set(comments_by_merchant_key_map) - {item["merchantKey"] for item in decided_items}
+def _join_comments(decided_items: list[dict[str, Any]], answers: ReviewAnswers) -> dict[str, str]:
+    unknown_merchant_keys = set(answers.merchant_answers.comments_by_target_map) - {item["merchantKey"] for item in decided_items}
     if unknown_merchant_keys:
         raise ProposalFormatError(f"--comment names merchant keys that no approved, kept or set row holds: {sorted(unknown_merchant_keys)}")
+    _require_transactions_of(decided_items, set(answers.transaction_answers.comments_by_target_map), "--comment of an approved, kept or set transaction")
 
-    return {
-        item["transaction"]["id"]: _join_comment(item["transaction"]["comment"], comments_by_merchant_key_map[item["merchantKey"]])
-        for item in decided_items
-        if item["merchantKey"] in comments_by_merchant_key_map
-    }
+    comments_by_transaction_id_map: dict[str, str] = {}
+    for item in decided_items:
+        comment = answers.find_comment(item)
+        if comment is not None:
+            comments_by_transaction_id_map[item["transaction"]["id"]] = _join_comment(item["transaction"]["comment"], comment)
+    return comments_by_transaction_id_map
 
 
 def _join_comment(current_comment: str, added_text: str) -> str:

@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
-from zenmoney_cleaner.applying.approval import ProposalFormatError, ReviewAnswers, approve_proposal
+from zenmoney_cleaner.applying.approval import ConflictingAnswersError, ProposalFormatError, ReviewAnswers, TargetAnswers, approve_proposal
 from zenmoney_cleaner.categorizing.agent_answers import AnswerError, judge_by_answers, list_unsearchable_transaction_ids
 from zenmoney_cleaner.categorizing.category_catalog import CategoryCatalog, UnknownCategoryError
 from zenmoney_cleaner.categorizing.categorizing_scope import CategorizingMode, CategorizingScope
@@ -59,6 +60,7 @@ from zenmoney_cleaner.snapshot.snapshot_merger import IncompletePagesError, Unkn
 _RERUN_EXIT_CODE = 2
 _PLACES_FILE_NAME = "places.yml"
 _HISTORY_FILE_NAME = "history.json"
+_TRANSACTION_TARGET_PREFIX = "tx:"
 _EXAMPLE_FOLDER = Path(__file__).resolve().parents[2] / "config.example"
 
 
@@ -82,6 +84,7 @@ _USER_ERRORS = (
     MissingScopeError,
     MissingAdjustmentCategoryError,
     ProposalFormatError,
+    ConflictingAnswersError,
     MissingHomeError,
     HomeAlreadySetUpError,
 )
@@ -344,21 +347,7 @@ def approve(arguments: argparse.Namespace) -> None:
     home = arguments.home_path
     raw_proposal = json.loads(Path(arguments.proposal).read_text(encoding="utf-8"))
 
-    chosen_category_keys_by_merchant_key_map = dict(choice.rsplit("=", 1) for choice in arguments.set)
-    skipped_merchant_keys = set(arguments.skip)
-    kept_undecided_merchant_keys: set[str | None] = set()
-    if arguments.keep_other_undecided:
-        kept_undecided_merchant_keys = {
-            item["merchantKey"] for item in raw_proposal.get("undecided", [])
-        } - skipped_merchant_keys - set(chosen_category_keys_by_merchant_key_map)
-    answers = ReviewAnswers(
-        minimum_confidence=Confidence(arguments.min_confidence),
-        skipped_merchant_keys=frozenset(skipped_merchant_keys),
-        kept_merchant_keys=frozenset(arguments.keep),
-        chosen_category_keys_by_merchant_key_map=chosen_category_keys_by_merchant_key_map,
-        kept_undecided_merchant_keys=frozenset(kept_undecided_merchant_keys),
-        comments_by_merchant_key_map=dict(comment.split("=", 1) for comment in arguments.comment),
-    )
+    answers = _read_review_answers(arguments, raw_proposal)
     approval = approve_proposal(raw_proposal, answers)
 
     raw_batches = {
@@ -392,9 +381,44 @@ def corrections(arguments: argparse.Namespace) -> None:
     )
 
 
+def _read_review_answers(arguments: argparse.Namespace, raw_proposal: dict[str, Any]) -> ReviewAnswers:
+    skipped_merchant_keys, skipped_transaction_ids = _split_targets(dict.fromkeys(arguments.skip, ""))
+    kept_merchant_keys, kept_transaction_ids = _split_targets(dict.fromkeys(arguments.keep, ""))
+    chosen_category_keys_by_merchant_key_map, chosen_category_keys_by_transaction_id_map = _split_targets(
+        dict(choice.rsplit("=", 1) for choice in arguments.set)
+    )
+    comments_by_merchant_key_map, comments_by_transaction_id_map = _split_targets(dict(comment.split("=", 1) for comment in arguments.comment))
+    kept_undecided_merchant_keys: set[str | None] = set()
+    if arguments.keep_other_undecided:
+        kept_undecided_merchant_keys = {
+            item["merchantKey"] for item in raw_proposal.get("undecided", [])
+        } - set(skipped_merchant_keys) - set(chosen_category_keys_by_merchant_key_map)
+
+    return ReviewAnswers(
+        minimum_confidence=Confidence(arguments.min_confidence),
+        merchant_answers=TargetAnswers(
+            frozenset(skipped_merchant_keys), frozenset(kept_merchant_keys), chosen_category_keys_by_merchant_key_map, comments_by_merchant_key_map
+        ),
+        transaction_answers=TargetAnswers(
+            frozenset(skipped_transaction_ids), frozenset(kept_transaction_ids), chosen_category_keys_by_transaction_id_map, comments_by_transaction_id_map
+        ),
+        kept_undecided_merchant_keys=frozenset(kept_undecided_merchant_keys),
+    )
+
+
+def _split_targets(values_by_target_map: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+    values_by_merchant_key_map = {target: value for target, value in values_by_target_map.items() if not target.startswith(_TRANSACTION_TARGET_PREFIX)}
+    values_by_transaction_id_map = {
+        target.removeprefix(_TRANSACTION_TARGET_PREFIX): value
+        for target, value in values_by_target_map.items()
+        if target.startswith(_TRANSACTION_TARGET_PREFIX)
+    }
+    return values_by_merchant_key_map, values_by_transaction_id_map
+
+
 def _read_choice(text: str) -> str:
     if "=" not in text:
-        raise argparse.ArgumentTypeError(f"{text!r} is not MERCHANT KEY=category key")
+        raise argparse.ArgumentTypeError(f"{text!r} is not TARGET=value")
     return text
 
 
@@ -483,17 +507,17 @@ def _build_parser() -> argparse.ArgumentParser:
     approve_parser = subparsers.add_parser("approve", help="turn the approved part of a proposal into connector batches and record it as verified")
     approve_parser.add_argument("--proposal", required=True)
     approve_parser.add_argument("--min-confidence", choices=[confidence.value for confidence in Confidence], default="high")
-    approve_parser.add_argument("--skip", action="append", default=[], help="merchant key left undecided; repeatable")
-    approve_parser.add_argument("--keep", action="append", default=[], help="merchant key whose current category the user confirmed; repeatable")
+    approve_parser.add_argument("--skip", action="append", default=[], help="merchant key, or tx:TRANSACTION ID, left undecided; repeatable")
+    approve_parser.add_argument("--keep", action="append", default=[], help="merchant key, or tx:TRANSACTION ID, whose current category the user confirmed; repeatable")
     approve_parser.add_argument(
         "--keep-other-undecided", action="store_true", help="confirm the current category of every undecided merchant that --skip and --set do not name"
     )
     approve_parser.add_argument(
-        "--set", action="append", default=[], type=_read_choice, help="MERCHANT KEY=category key the user chose for that merchant; repeatable"
+        "--set", action="append", default=[], type=_read_choice, help="MERCHANT KEY=category key, or tx:TRANSACTION ID=category key, the user chose; an answer for a transaction wins over the one for its merchant; repeatable"
     )
     approve_parser.add_argument(
         "--comment", action="append", default=[], type=_read_choice,
-        help="MERCHANT KEY=text added to the comment of the approved, kept or set transactions of that merchant, after the comment they hold; repeatable",
+        help="MERCHANT KEY=text, or tx:TRANSACTION ID=text, added to the comment of the approved, kept or set transactions it names, after the comment they hold; repeatable",
     )
     approve_parser.add_argument("--out", required=True, help="batches file to write")
     _add_home_argument(approve_parser, "verified.yml")
