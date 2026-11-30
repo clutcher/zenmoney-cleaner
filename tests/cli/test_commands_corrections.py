@@ -166,6 +166,21 @@ def test_should_list_the_earlier_merged_corrections_again_when_a_merged_correcti
     assert kept_change["upsert"]["expense"]["amount"] == 4.5
 
 
+def test_should_leave_the_old_corrections_of_an_account_alone_when_the_config_skips_it(tmp_path: Path) -> None:
+    # given
+    config_text = CONFIG_TEXT + "corrections: {ignore_accounts: [Main Card]}\n"
+    old_corrections = [build_correction("c-1", "2025-03-15", -24.40), build_correction("c-2", "2025-08-30", -50.28)]
+
+    # when
+    _run_corrections(tmp_path, [*old_corrections, build_expense("p-1", "2025-11-28", 2.5, "CAFE ORBIT")], config_text=config_text)
+
+    # then
+    proposal = read_json(tmp_path / "corrections" / "proposal.json")
+    assert proposal["changes"] == []
+    assert proposal["openChains"] == []
+    assert "Left alone by config (corrections.ignore_accounts): Main Card." in (tmp_path / "corrections" / "proposal.md").read_text(encoding="utf-8")
+
+
 def test_should_send_the_merged_correction_before_deleting_the_others_when_the_user_approves_the_merge(tmp_path: Path) -> None:
     # given
     old_corrections = [build_correction("c-1", "2025-03-15", -24.40), build_correction("c-2", "2025-08-30", -50.28)]

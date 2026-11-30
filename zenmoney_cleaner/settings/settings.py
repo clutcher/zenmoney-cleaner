@@ -76,6 +76,7 @@ class CorrectionSettings:
     max_match_size: int
     adjustment_category_name: str | None = None
     merge_after_days: int = 30
+    ignored_account_names: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

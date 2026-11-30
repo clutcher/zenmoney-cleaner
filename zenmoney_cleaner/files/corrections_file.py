@@ -86,6 +86,10 @@ def _render_markdown(report: CorrectionReport) -> str:
         f"{len(report.closed_chains)} closed chains with {deletion_count} corrections to delete, {len(report.open_chains)} open chains, "
         f"{len(report.old_correction_merges)} accounts whose old corrections merge into 1.",
         "",
+    ]
+    if report.ignored_account_names:
+        lines += [f"Left alone by config (corrections.ignore_accounts): {', '.join(report.ignored_account_names)}.", ""]
+    lines += [
         "## Closed chains",
         "",
         "Each chain adds up to 0, so deleting it leaves the balance as it is.",

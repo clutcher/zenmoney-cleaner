@@ -19,7 +19,7 @@ Run the fetch-transactions skill with its correction history query, for the last
 
 ## 2. Find the chains
 
-Run `<cli> corrections --snapshot <run>/snapshot.json --out <out>`. Per account, it takes only the corrections a sync made: those in the balance-adjustment category with a sync source and no payee, so an entry the user typed into that category is never touched. It writes `proposal.md` and `proposal.json` into `<out>`:
+Run `<cli> corrections --snapshot <run>/snapshot.json --out <out>`. Per account, it takes only the corrections a sync made: those in the balance-adjustment category with a sync source and no payee, so an entry the user typed into that category is never touched. The accounts that `corrections.ignore_accounts` of `config.yml` lists are left alone entirely, and `proposal.md` names them; where the user wants an account never touched, add it there instead of skipping it on each run. It writes `proposal.md` and `proposal.json` into `<out>`:
 
 - Closed chains: runs of consecutive corrections that add up to 0 within 0.01. Deleting such a chain leaves every balance as it was.
 - Old corrections to merge: per account, the open corrections older than `corrections.merge_after_days` days (30 by default) merge into the newest of them, because a bank sync no longer explains them. It takes their net, as an expense or an income by its sign, keeps its category and source, and lists each merged correction with its date and amount in its comment after `consolidated:`; the others are deleted. Every balance stays as it is. A younger correction is left alone, because a late sync can still close it, and an account with 1 old correction has nothing to merge.

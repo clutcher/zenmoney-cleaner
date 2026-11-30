@@ -65,6 +65,7 @@ class CorrectionReport:
     closed_chains: tuple[ClosedChain, ...]
     open_chains: tuple[OpenChain, ...]
     old_correction_merges: tuple[OldCorrectionMerge, ...]
+    ignored_account_names: tuple[str, ...]
 
 
 class MissingAdjustmentCategoryError(Exception):
@@ -80,9 +81,14 @@ def find_correction_chains(snapshot: Snapshot, settings: CorrectionSettings) -> 
         )
 
     corrections_by_account_id_map: dict[str, list[Transaction]] = defaultdict(list)
+    ignored_account_names: set[str] = set()
     for transaction in snapshot.transactions:
-        if transaction.is_auto_correction():
-            corrections_by_account_id_map[transaction.account_id].append(transaction)
+        if not transaction.is_auto_correction():
+            continue
+        if transaction.account_name in settings.ignored_account_names:
+            ignored_account_names.add(transaction.account_name)
+            continue
+        corrections_by_account_id_map[transaction.account_id].append(transaction)
 
     newest_day = max((transaction.date for transaction in snapshot.transactions), default=date.min)
     closed_chains: list[ClosedChain] = []
@@ -105,7 +111,7 @@ def find_correction_chains(snapshot: Snapshot, settings: CorrectionSettings) -> 
         if len(old_corrections) > 1:
             old_correction_merges.append(OldCorrectionMerge(account_id, account_name, old_corrections))
 
-    return CorrectionReport(tuple(closed_chains), tuple(open_chains), tuple(old_correction_merges))
+    return CorrectionReport(tuple(closed_chains), tuple(open_chains), tuple(old_correction_merges), tuple(sorted(ignored_account_names)))
 
 
 def _list_merged_entries(correction: Transaction) -> list[str]:
