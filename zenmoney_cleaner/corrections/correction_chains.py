@@ -11,6 +11,8 @@ _PENDING_DAYS = 7
 _MATCH_LIMIT = 5
 _ROUNDING_MINOR_UNITS = 1
 _CANDIDATE_LIMIT = 5
+_MERGED_LABEL = "consolidated: "
+_COMMENT_SEPARATOR = " · "
 
 
 @dataclass(frozen=True)
@@ -36,9 +38,33 @@ class OpenChain:
 
 
 @dataclass(frozen=True)
+class OldCorrectionMerge:
+    account_id: str
+    account_name: str
+    corrections: tuple[Transaction, ...]
+
+    @property
+    def kept_correction(self) -> Transaction:
+        return self.corrections[-1]
+
+    @property
+    def net(self) -> float:
+        return self.kept_correction.currency.round_amount(sum(correction.signed_amount() for correction in self.corrections))
+
+    def describe_kept_comment(self) -> str:
+        own_comment = self.kept_correction.comment.split(_MERGED_LABEL, 1)[0].removesuffix(_COMMENT_SEPARATOR)
+        merged_text = _MERGED_LABEL + ", ".join(entry for correction in self.corrections for entry in _list_merged_entries(correction))
+        if not own_comment:
+            return merged_text
+
+        return f"{own_comment}{_COMMENT_SEPARATOR}{merged_text}"
+
+
+@dataclass(frozen=True)
 class CorrectionReport:
     closed_chains: tuple[ClosedChain, ...]
     open_chains: tuple[OpenChain, ...]
+    old_correction_merges: tuple[OldCorrectionMerge, ...]
 
 
 class MissingAdjustmentCategoryError(Exception):
@@ -61,19 +87,33 @@ def find_correction_chains(snapshot: Snapshot, settings: CorrectionSettings) -> 
     newest_day = max((transaction.date for transaction in snapshot.transactions), default=date.min)
     closed_chains: list[ClosedChain] = []
     open_chains: list[OpenChain] = []
+    old_correction_merges: list[OldCorrectionMerge] = []
     for account_id, corrections in corrections_by_account_id_map.items():
         account_name = snapshot.get_account(account_id).name
         chains, open_corrections = _split_into_chains(sorted(corrections, key=lambda correction: (correction.date, correction.id)))
         closed_chains += [ClosedChain(account_name, chain) for chain in chains]
-        if open_corrections:
-            account_transactions = [
-                transaction
-                for transaction in snapshot.transactions
-                if transaction.account_id == account_id and not transaction.is_auto_correction()
-            ]
-            open_chains.append(_describe_open_chain(account_name, open_corrections, account_transactions, settings, newest_day))
+        if not open_corrections:
+            continue
 
-    return CorrectionReport(tuple(closed_chains), tuple(open_chains))
+        account_transactions = [
+            transaction
+            for transaction in snapshot.transactions
+            if transaction.account_id == account_id and not transaction.is_auto_correction()
+        ]
+        open_chains.append(_describe_open_chain(account_name, open_corrections, account_transactions, settings, newest_day))
+        old_corrections = tuple(correction for correction in open_corrections if (newest_day - correction.date).days > settings.merge_after_days)
+        if len(old_corrections) > 1:
+            old_correction_merges.append(OldCorrectionMerge(account_id, account_name, old_corrections))
+
+    return CorrectionReport(tuple(closed_chains), tuple(open_chains), tuple(old_correction_merges))
+
+
+def _list_merged_entries(correction: Transaction) -> list[str]:
+    if _MERGED_LABEL in correction.comment:
+        return correction.comment.split(_MERGED_LABEL, 1)[1].split(", ")
+
+    amount = correction.currency.round_amount(correction.signed_amount())
+    return [f"{correction.date.isoformat()} {amount:+.{correction.currency.decimals}f}"]
 
 
 def _describe_adjustment_candidates(snapshot: Snapshot) -> str:

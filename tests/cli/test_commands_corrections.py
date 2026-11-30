@@ -5,6 +5,7 @@ import pytest
 
 from tests.support.zenmoney_responses import (
     CATEGORIES_RESPONSE,
+    CARD_ID,
     CONFIG_TEXT,
     GROCERIES_ID,
     YEN_ID,
@@ -129,3 +130,54 @@ def test_should_close_a_chain_within_1_yen_when_the_account_holds_a_currency_wit
 
     # then
     assert sorted(change["deleteId"] for change in proposal["changes"]) == ["c-1", "c-2"]
+
+
+def test_should_merge_the_old_open_corrections_of_an_account_into_the_newest_of_them_when_they_are_older_than_the_limit(tmp_path: Path) -> None:
+    # given
+    old_corrections = [build_correction("c-1", "2025-03-15", -24.40), build_correction("c-2", "2025-08-30", -50.28), build_correction("c-3", "2025-09-03", 71.28)]
+    recent_correction = build_correction("c-4", "2025-11-27", -5.60)
+    newest_purchase = build_expense("p-1", "2025-11-28", 2.5, "CAFE ORBIT")
+
+    # when
+    proposal = _find_corrections(tmp_path, [*old_corrections, recent_correction, newest_purchase])
+
+    # then
+    kept_change = next(change for change in proposal["changes"] if change.get("upsert"))
+    assert kept_change["upsert"] == {
+        "id": "c-3",
+        "expense": {"accountId": CARD_ID, "amount": 3.4},
+        "comment": "Account balance auto-adjustment · consolidated: 2025-03-15 -24.40, 2025-08-30 -50.28, 2025-09-03 +71.28",
+    }
+    assert sorted(change["deleteId"] for change in proposal["changes"] if change.get("deleteId")) == ["c-1", "c-2"]
+
+
+def test_should_list_the_earlier_merged_corrections_again_when_a_merged_correction_merges_once_more(tmp_path: Path) -> None:
+    # given
+    merged_correction = build_correction("c-1", "2025-09-03", -3.40) | {"comment": "Account balance auto-adjustment · consolidated: 2025-03-15 -24.40, 2025-09-03 +21.00"}
+    later_correction = build_correction("c-2", "2025-10-01", -1.10)
+    newest_purchase = build_expense("p-1", "2025-11-28", 2.5, "CAFE ORBIT")
+
+    # when
+    proposal = _find_corrections(tmp_path, [merged_correction, later_correction, newest_purchase])
+
+    # then
+    kept_change = next(change for change in proposal["changes"] if change.get("upsert"))
+    assert kept_change["upsert"]["comment"] == "Account balance auto-adjustment · consolidated: 2025-03-15 -24.40, 2025-09-03 +21.00, 2025-10-01 -1.10"
+    assert kept_change["upsert"]["expense"]["amount"] == 4.5
+
+
+def test_should_send_the_merged_correction_before_deleting_the_others_when_the_user_approves_the_merge(tmp_path: Path) -> None:
+    # given
+    old_corrections = [build_correction("c-1", "2025-03-15", -24.40), build_correction("c-2", "2025-08-30", -50.28)]
+    _run_corrections(tmp_path, [*old_corrections, build_expense("p-1", "2025-11-28", 2.5, "CAFE ORBIT")])
+    batches_path = tmp_path / "batches.json"
+
+    # when
+    main(["approve", "--proposal", str(tmp_path / "corrections" / "proposal.json"), "--out", str(batches_path), "--home", str(tmp_path / "home")])
+
+    # then
+    batches = read_json(batches_path)
+    assert [upsert["id"] for upsert in batches["upsertBatches"][0]] == ["c-2"]
+    assert batches["upsertBatches"][0][0]["expense"]["amount"] == 74.68
+    assert batches["deleteBatches"] == [["c-1"]]
+    assert "c-2" not in (tmp_path / "home" / "verified.yml").read_text(encoding="utf-8")

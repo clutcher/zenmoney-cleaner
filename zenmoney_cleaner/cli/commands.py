@@ -377,7 +377,8 @@ def corrections(arguments: argparse.Namespace) -> None:
     deletion_count = sum(len(chain.corrections) for chain in report.closed_chains)
     print(
         f"corrections: {len(report.closed_chains)} closed chains with {deletion_count} corrections to delete, "
-        f"{len(report.open_chains)} open chains → {Path(arguments.out) / 'proposal.md'}"
+        f"{len(report.open_chains)} open chains, {len(report.old_correction_merges)} accounts whose old corrections merge into 1 "
+        f"→ {Path(arguments.out) / 'proposal.md'}"
     )
 
 

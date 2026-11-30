@@ -31,7 +31,7 @@ The home folder holds your settings and history. Every command takes the first o
 
 `history.overlap_days`, 7 by default, is how many days before the newest day of `history.json` each fetch starts, so payments that the bank posts days later with an earlier date are fetched; raise it for a bank that posts up to 60 days late.
 
-`corrections.match_window_days` is how many days before a balance correction a pending purchase may be dated, and `corrections.max_match_size` the most transactions that 1 correction is matched against. `corrections.adjustment_category` is optional: the name of your balance-adjustment category, used instead of the id that Zenmoney reports; the corrections skill writes it when Zenmoney reports none.
+`corrections.match_window_days` is how many days before a balance correction a pending purchase may be dated, and `corrections.max_match_size` the most transactions that 1 correction is matched against. `corrections.merge_after_days` (30 by default) is the age in days after which the open corrections of an account merge into 1, the newest of them, which takes their net and lists them in its comment. `corrections.adjustment_category` is optional: the name of your balance-adjustment category, used instead of the id that Zenmoney reports; the corrections skill writes it when Zenmoney reports none.
 
 ## policy.md
 
