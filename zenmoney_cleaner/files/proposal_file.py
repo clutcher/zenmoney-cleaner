@@ -1,5 +1,6 @@
 import json
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,14 @@ _EXAMPLE_COUNT = 3
 _SHOWN_REASON_COUNT = 2
 _ROW_HEADER = "| # | Date | Shop | Account | Amount | Comment | Now → New | Why |"
 _ROW_RULE = "|---|---|---|---|---|---|---|---|"
+_SUB_ROW_SHOP_TEXT = "↳"
+
+
+@dataclass(frozen=True)
+class _ProposalRow:
+    label: str
+    merchant_key: str | None
+    items: list[dict[str, Any]]
 
 
 def write_category_proposal(proposal: CategoryProposal, catalog: CategoryCatalog, directory: Path) -> None:
@@ -33,6 +42,7 @@ def write_category_proposal(proposal: CategoryProposal, catalog: CategoryCatalog
     ]
     raw_unknown_merchants = [_write_unknown_merchant(merchant) for merchant in proposal.unknown_merchants]
     raw_unknown_merchants.sort(key=lambda merchant: -merchant["transactionCount"])
+    change_rows, undecided_rows = _number_rows(raw_changes, raw_unknown_merchants, raw_undecided)
 
     raw_proposal = {
         "mode": proposal.scope.mode.value,
@@ -44,7 +54,7 @@ def write_category_proposal(proposal: CategoryProposal, catalog: CategoryCatalog
     }
     _write_json(raw_proposal, directory / "proposal.json")
     _write_json(raw_unknown_merchants, directory / "unknown-merchants.json")
-    proposal_text = _render_markdown(proposal.scope.mode.value, raw_changes, raw_agreements, raw_unknown_merchants, raw_undecided)
+    proposal_text = _render_markdown(proposal.scope.mode.value, change_rows, undecided_rows, raw_agreements, len(raw_unknown_merchants))
     (directory / "proposal.md").write_text(proposal_text, encoding="utf-8")
 
 
@@ -127,38 +137,55 @@ def _sum_by_currency(transactions: tuple[Transaction, ...]) -> dict[str, float]:
     return {currency.code: currency.round_amount(amount) for currency, amount in amounts_by_currency_map.items()}
 
 
-def _render_markdown(
-    mode: str,
-    raw_changes: list[dict[str, Any]],
-    raw_agreements: list[dict[str, Any]],
-    raw_unknown_merchants: list[dict[str, Any]],
-    raw_undecided: list[dict[str, Any]],
-) -> str:
-    summary_text = (
-        f"{len(raw_changes)} changes, {len(raw_agreements)} transactions confirmed, "
-        f"{len(raw_unknown_merchants)} merchants undecided. The numbers run on from Changes into Undecided, so each number names 1 row."
-    )
-    lines = [f"# Category proposal ({mode})", "", summary_text, ""]
-
+def _number_rows(
+    raw_changes: list[dict[str, Any]], raw_unknown_merchants: list[dict[str, Any]], raw_undecided: list[dict[str, Any]]
+) -> tuple[list[_ProposalRow], list[_ProposalRow]]:
     change_groups = _group_changes(raw_changes)
-    lines += ["## Changes", "", _ROW_HEADER, _ROW_RULE]
-    for number, (merchant_key, merchant_changes) in enumerate(change_groups, start=1):
-        first_change = merchant_changes[0]
-        target_text = f"{first_change['transaction']['currentCategory'] or '(none)'} → {_describe_target(first_change)}"
-        why_text = f"{first_change['confidence']}, {first_change['source']}: {first_change['reason']}"
-        lines.append(_render_row(number, merchant_key, [change["transaction"] for change in merchant_changes], target_text, why_text))
-    lines.append("")
-
-    lines += ["## Undecided", "", _ROW_HEADER, _ROW_RULE]
-    undecided_rows = [
-        (merchant, items)
+    undecided_groups = [
+        (merchant["merchantKey"], items)
         for merchant in raw_unknown_merchants
         for items in _split_by_currency([item for item in raw_undecided if item["merchantKey"] == merchant["merchantKey"]])
     ]
-    for number, (merchant, items) in enumerate(undecided_rows, start=len(change_groups) + 1):
-        transactions = [item["transaction"] for item in items]
-        target_text = f"{', '.join(merchant['currentCategories'])} → {_describe_likely_categories(items)}"
-        lines.append(_render_row(number, merchant["merchantKey"], transactions, target_text, _summarize_reasons(items)))
+    change_rows = [_ProposalRow(str(number), merchant_key, changes) for number, (merchant_key, changes) in enumerate(change_groups, start=1)]
+    undecided_rows = [
+        _ProposalRow(str(number), merchant_key, sorted(items, key=lambda item: (item["transaction"]["date"], item["transaction"]["id"])))
+        for number, (merchant_key, items) in enumerate(undecided_groups, start=len(change_rows) + 1)
+    ]
+
+    for row in change_rows:
+        for change in row.items:
+            change["row"] = row.label
+    for row in undecided_rows:
+        for index, item in enumerate(row.items, start=1):
+            item["row"] = row.label if len(row.items) == 1 else f"{row.label}.{index}"
+    return change_rows, undecided_rows
+
+
+def _render_markdown(
+    mode: str, change_rows: list[_ProposalRow], undecided_rows: list[_ProposalRow], raw_agreements: list[dict[str, Any]], unknown_merchant_count: int
+) -> str:
+    summary_text = (
+        f"{sum(len(row.items) for row in change_rows)} changes, {len(raw_agreements)} transactions confirmed, "
+        f"{unknown_merchant_count} merchants undecided. The numbers run on from Changes into Undecided, so each number names 1 row; "
+        "an undecided row of several transactions lists each of them below it, as 8.1, 8.2, so each can get its own answer."
+    )
+    lines = [f"# Category proposal ({mode})", "", summary_text, ""]
+
+    lines += ["## Changes", "", _ROW_HEADER, _ROW_RULE]
+    for row in change_rows:
+        first_change = row.items[0]
+        target_text = f"{first_change['transaction']['currentCategory'] or '(none)'} → {_describe_target(first_change)}"
+        why_text = f"{first_change['confidence']}, {first_change['source']}: {first_change['reason']}"
+        lines.append(_render_row(row.label, row.merchant_key, [change["transaction"] for change in row.items], target_text, why_text))
+    lines.append("")
+
+    lines += ["## Undecided", "", _ROW_HEADER, _ROW_RULE]
+    for row in undecided_rows:
+        current_category_text = ", ".join(dict.fromkeys(item["transaction"]["currentCategory"] or "(none)" for item in row.items))
+        target_text = f"{current_category_text} → {_describe_likely_categories(row.items)}"
+        lines.append(_render_row(row.label, row.merchant_key, [item["transaction"] for item in row.items], target_text, _summarize_reasons(row.items)))
+        if len(row.items) > 1:
+            lines += [_render_sub_row(item) for item in row.items]
     lines.append("")
 
     lines += ["## Confirmed", "", "| Merchant | Category | Transactions | Evidence |", "|---|---|---|---|"]
@@ -171,14 +198,19 @@ def _render_markdown(
     return "\n".join(lines) + "\n"
 
 
-def _render_row(number: int, merchant_key: str | None, transactions: list[dict[str, Any]], target_text: str, why_text: str) -> str:
+def _render_sub_row(raw_item: dict[str, Any]) -> str:
+    target_text = f"{raw_item['transaction']['currentCategory'] or '(none)'} → {_describe_likely_categories([raw_item])}"
+    return _render_row(raw_item["row"], _SUB_ROW_SHOP_TEXT, [raw_item["transaction"]], target_text, raw_item["reason"])
+
+
+def _render_row(label: str, shop_text: str | None, transactions: list[dict[str, Any]], target_text: str, why_text: str) -> str:
     dates = sorted(transaction["date"] for transaction in transactions)
     date_text = dates[0] if len(dates) == 1 else f"{dates[0]} … {dates[-1]} (×{len(dates)})"
     account_text = ", ".join(dict.fromkeys(transaction["account"] for transaction in transactions))
     currency = Currency(transactions[0]["currency"])
     amount_text = f"{currency.round_amount(sum(transaction['amount'] for transaction in transactions))} {currency.code}"
     comment_text = next((transaction["comment"] for transaction in transactions if transaction["comment"]), "")
-    cells = [str(number), date_text, merchant_key or _NO_PAYEE_TEXT, account_text, amount_text, comment_text, target_text, why_text]
+    cells = [label, date_text, shop_text or _NO_PAYEE_TEXT, account_text, amount_text, comment_text, target_text, why_text]
     return "| " + " | ".join(cell.replace("|", "/") for cell in cells) + " |"
 
 

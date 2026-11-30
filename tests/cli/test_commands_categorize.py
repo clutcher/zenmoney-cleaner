@@ -393,6 +393,26 @@ def test_should_number_the_undecided_rows_after_the_changes_when_the_proposal_ho
     assert "| 2 | 2025-11-02 … 2025-11-03 (×2) | TOMAS BREK | Main Card | -12 EUR |  | Groceries → ? | a person |" in proposal_lines
 
 
+def test_should_list_each_transaction_of_an_undecided_row_under_it_with_its_own_number_when_the_row_holds_several(tmp_path: Path) -> None:
+    # given
+    payments = [build_expense("t-2", "2025-11-03", 7, "TOMAS BREK", GROCERIES_ID), build_expense("t-1", "2025-11-02", 5, "TOMAS BREK", CLOTHING_ID)]
+    run = start_run(tmp_path, payments, "recheck-all")
+    run.run("prepare")
+    unsearchable_answer = {"category": None, "confidence": "low", "reason": "a person", "searchable": False}
+    run.answer_every_task("categorize", {"t-1": unsearchable_answer, "t-2": unsearchable_answer})
+    run.run("route")
+    run.run("verify")
+
+    # when
+    run.run("propose")
+
+    # then
+    proposal_lines = (run.out / "proposal.md").read_text(encoding="utf-8").splitlines()
+    assert "| 1.1 | 2025-11-02 | ↳ | Main Card | -5 EUR |  | Clothing → ? | a person |" in proposal_lines
+    assert "| 1.2 | 2025-11-03 | ↳ | Main Card | -7 EUR |  | Groceries → ? | a person |" in proposal_lines
+    assert {item["transaction"]["id"]: item["row"] for item in run.read_proposal()["undecided"]} == {"t-1": "1.1", "t-2": "1.2"}
+
+
 def test_should_show_1_row_per_currency_when_an_undecided_merchant_is_paid_in_2_currencies(tmp_path: Path) -> None:
     # given
     euro_payment = build_expense("t-1", "2025-11-02", 6, "TOMAS BREK", GROCERIES_ID)
